@@ -2872,6 +2872,7 @@ export function seadexStats(): { tracked: number; best: number } {
   const byShow = new Map<string, JsonObject[]>()
   for (const result of resultsForRequest()) {
     if (result.status === 'new') continue // not in the library
+    if (result.arr === 'Radarr') continue // movies - the public counter is anime series only
     const key = String(result.group_id ?? result.anilist_id ?? result.title ?? result.key)
     const list = byShow.get(key)
     if (list) list.push(result)
