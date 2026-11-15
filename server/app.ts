@@ -109,7 +109,12 @@ export function getState(): ScanState {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  if (!(error instanceof Error)) return String(error)
+  // Node's fetch reports every network failure as a bare "fetch failed" and
+  // keeps the real reason (ECONNRESET, connect timeout, ...) on `cause`.
+  const cause = (error as { cause?: { code?: string; message?: string } }).cause
+  const detail = cause?.code || cause?.message
+  return detail && !error.message.includes(detail) ? `${error.message} (${detail})` : error.message
 }
 
 function timestamp(date = new Date()): string {
@@ -2145,12 +2150,29 @@ function isTimeoutLikeError(error: unknown): boolean {
   return /abort|timed out|timeout/i.test(error.message)
 }
 
+function isConnectPhaseError(error: unknown): boolean {
+  const code = (error as { cause?: { code?: string } })?.cause?.code
+  return code === 'ECONNREFUSED' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'EAI_AGAIN' || code === 'ENOTFOUND'
+}
+
 async function qbRequest(config: Config, path: string, init: RequestInit = {}, retry = true, timeout = 30_000): Promise<Response> {
   const base = config.qbittorrent_url.replace(/\/$/, '')
   if (!base) throw new Error('qBittorrent is not configured (Config tab)')
   qbSession ||= await qbLogin(base, config.qbittorrent_user, config.qbittorrent_pass)
   const headers = new Headers(init.headers); if (qbSession.cookie) headers.set('Cookie', qbSession.cookie)
-  const response = await fetchWithTimeout(`${base}${path}`, { ...init, headers }, timeout)
+  // A bulk add runs ~20 workers against qBittorrent at once; when its WebUI is
+  // busy a connection can be refused or time out before it is even made. Those
+  // never reached qBittorrent, so retrying is always safe (even for the add).
+  let response: Response | undefined
+  for (let attempt = 0; ; attempt++) {
+    try {
+      response = await fetchWithTimeout(`${base}${path}`, { ...init, headers }, timeout)
+      break
+    } catch (error) {
+      if (attempt >= 3 || !isConnectPhaseError(error)) throw error
+      await sleep(1000 * 2 ** attempt)
+    }
+  }
   if (response.status === 403 && retry) { qbSession = await qbLogin(base, config.qbittorrent_user, config.qbittorrent_pass); return qbRequest(config, path, init, false, timeout) }
   return response
 }
