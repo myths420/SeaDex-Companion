@@ -776,6 +776,7 @@ export async function localItems(config: Config, scope: ScanScope = {}): Promise
       const groupsBySeasonEpisode = new Map<number, Map<string, Set<number>>>()
       const episodeNumbersBySeason = new Map<number, Set<number>>()
       const fileEpisodes = new Map<number, { season: number; episode: number }[]>()
+      const fileSizesBySeasonEpisode = new Map<number, Map<number, number[]>>()
       // A season is shown when any episode has aired or any episode file exists;
       // announced seasons with neither signal (TVDB usually leaves air dates
       // empty until a schedule is set) are assumed unreleased and hidden.
@@ -796,6 +797,11 @@ export async function localItems(config: Config, scope: ScanScope = {}): Promise
         const group = String(episode.episodeFile?.releaseGroup || fileGroups.get(fileId) || '').trim()
         if (fileId && !fileSizes.has(fileId) && episode.episodeFile?.size) fileSizes.set(fileId, Number(episode.episodeFile.size))
         if (fileId) fileEpisodes.set(fileId, [...(fileEpisodes.get(fileId) || []), { season, episode: number }])
+        const exactSize = fileId ? fileSizes.get(fileId) || 0 : 0
+        if (exactSize > 0) {
+          const bySeason = fileSizesBySeasonEpisode.get(season) || new Map<number, number[]>()
+          bySeason.set(number, [...(bySeason.get(number) || []), exactSize]); fileSizesBySeasonEpisode.set(season, bySeason)
+        }
         if (!group) continue
         const groups = groupsBySeasonEpisode.get(season) || new Map<string, Set<number>>()
         const numbers = groups.get(group) || new Set<number>()
@@ -831,6 +837,7 @@ export async function localItems(config: Config, scope: ScanScope = {}): Promise
             ? Object.fromEntries([...episodeGroups].map(([group, numbers]) => [group, [...numbers].sort((left, right) => left - right)]))
             : {},
           sizes_by_episode: episodeSizes ? Object.fromEntries(episodeSizes) : {},
+          file_sizes_by_episode: fileSizesBySeasonEpisode.has(Number(number)) ? Object.fromEntries(fileSizesBySeasonEpisode.get(Number(number))!) : {},
         }
       }
       if (Object.keys(seasons).length) items.push({ arr: 'Sonarr', id: show.id, title: show.title, slug: show.titleSlug, tvdb_id: show.tvdbId || null, seasons })
@@ -1353,6 +1360,65 @@ export function partBestGroups(part: JsonObject): Set<string> {
   return new Set(orderedPartReleases(part.best, part.alts).filter(([kind]) => kind === 'best').map(([, release]) => release.releaseGroup.trim().toLowerCase()))
 }
 
+/**
+ * Sonarr only learns a release group from the end of the original file name,
+ * so many imports (folder-style names, "- B00BA" with zeros for O's, titles
+ * that parse as a group) end up with no group or a wrong one - and Companion
+ * then can never see that a SeaDex release is already in the library. A
+ * hardlinked or copied import has exactly the byte size of the file inside the
+ * SeaDex torrent, so matching sizes proves which release an episode came from
+ * regardless of what it is called.
+ */
+export interface ReleaseFileSizes { group: string; sizes: Set<number> }
+const MIN_SIZE_MATCH_BYTES = 5 * 1024 * 1024
+
+export function applySizeMatchedGroups(local: JsonObject, releases: ReleaseFileSizes[]): JsonObject {
+  const sizesByEpisode = Object.entries((local.file_sizes_by_episode || {}) as Record<string, unknown>)
+    .map(([episode, sizes]) => [Number(episode), (Array.isArray(sizes) ? sizes : []).map(Number).filter((size) => size >= MIN_SIZE_MATCH_BYTES)] as const)
+    .filter(([episode, sizes]) => episode > 0 && sizes.length > 0)
+  if (!sizesByEpisode.length || !releases.length) return local
+  const groupsByEpisode = new Map<string, Set<number>>(
+    Object.entries((local.groups_by_episode || {}) as Record<string, unknown[]>).map(([group, episodes]) => [group, new Set(episodes.map(Number))]),
+  )
+  const canonical = new Map([...groupsByEpisode.keys()].map((group) => [group.toLowerCase(), group]))
+  let changed = false
+  for (const release of releases) {
+    const group = String(release.group || '').trim()
+    if (!group || !release.sizes.size) continue
+    const key = canonical.get(group.toLowerCase()) || group
+    for (const [episode, sizes] of sizesByEpisode) {
+      if (!sizes.some((size) => release.sizes.has(size))) continue
+      const episodes = groupsByEpisode.get(key) || new Set<number>()
+      if (!episodes.has(episode)) { episodes.add(episode); changed = true }
+      groupsByEpisode.set(key, episodes); canonical.set(key.toLowerCase(), key)
+    }
+  }
+  if (!changed) return local
+  const seen = new Set<string>()
+  const groups = [...((local.groups || []) as string[]), ...groupsByEpisode.keys()].filter((group) => {
+    const key = group.toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true
+  })
+  return {
+    ...local, groups,
+    groups_by_episode: Object.fromEntries([...groupsByEpisode].map(([group, episodes]) => [group, [...episodes].sort((left, right) => left - right)])),
+  }
+}
+
+/** Byte sizes of the files in every given torrent that exists in qBittorrent (others are omitted). */
+export async function qbTorrentFileSizes(config: Config, hashes: string[]): Promise<Map<string, Set<number>>> {
+  const out = new Map<string, Set<number>>()
+  const present = await qbGetTorrents(config, hashes)
+  for (const torrent of present) {
+    const hash = String(torrent.hash || '').toLowerCase()
+    if (!hash || out.has(hash)) continue
+    const response = await qbRequest(config, `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`)
+    const text = await response.text()
+    if (response.status !== 200) continue
+    try { out.set(hash, new Set((JSON.parse(text) as JsonObject[]).map((file) => Number(file.size || 0)).filter((size) => size > 0))) } catch { /* unreadable file list: skip this torrent */ }
+  }
+  return out
+}
+
 export interface PartOwnership {
   have: Record<string, string[]>
   owned: Record<string, string[]>
@@ -1435,6 +1501,7 @@ export async function loadLocalLibrary(config: Config, scope: ScanScope = {}): P
 export interface ScanDependencies {
   seadexBest?: typeof seadexBest
   localItems?: (config: Config, scope?: ScanScope) => Promise<JsonObject[]>
+  qbFileSizes?: (config: Config, hashes: string[]) => Promise<Map<string, Set<number>>>
   anilistChain?: typeof anilistChain
   loadCache?: typeof loadCache
   saveLastResults?: typeof saveLastResults
@@ -1537,6 +1604,8 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
       return !['Sonarr', 'Radarr'].includes(source)
     })
     const results: JsonObject[] = []
+    const qbFileSizeCache = new Map<string, Set<number> | null>()
+    let qbFileSizeWarned = false
     // The disk copy of scan results was previously only written once, after
     // the whole loop finished - a container restart mid-scan (e.g. pulling a
     // new image) killed the process before that ever happened, discarding
@@ -1612,12 +1681,12 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
         continue
       }
       for (const [season, local] of seasonEntries) {
-        const localGroups: string[] = local.groups
+        let localGroups: string[] = local.groups
         setState({ message: `Resolving: ${item.title} (${season ? `S${String(season).padStart(2, '0')}` : 'Movie'})` })
         const entry = season >= 1 && season <= chain.length ? chain[season - 1] : chain[0]
         const alid = entry.id
         const parts = effectiveSeasonParts(local, entryParts(entry))
-        const partOwnership = localPartOwnership(local, parts)
+        let partOwnership = localPartOwnership(local, parts)
         const common: JsonObject = {
           group_id: chain[0].id, arr: item.arr, title: item.title, season, have: [...localGroups].sort(),
           library_key: libraryKey, mapping_override: Boolean(mappingId),
@@ -1660,6 +1729,37 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
             best: scopeReleaseToPart(selected, part.episodeCount, partIndex, parts.length, currentEpisodeOffset, season),
             alts: alternatives.map((release) => scopeReleaseToPart(release, part.episodeCount, partIndex, parts.length, currentEpisodeOffset, season)),
           })
+        }
+        // Recognise releases Sonarr could not attribute (blank/wrong group) by
+        // matching file sizes against the SeaDex torrents that are in qBittorrent.
+        if (resolved.length && Object.keys(local.file_sizes_by_episode || {}).length && config.qbittorrent_url) {
+          try {
+            const candidates = resolved.flatMap((part) => [part.best, ...part.alts] as ReleaseCandidate[])
+            const hashes = [...new Set(candidates.flatMap((release) => (release.info_hashes || []).filter((hash) => /^[0-9a-f]{40}$/i.test(hash)).map((hash) => hash.toLowerCase())))]
+            const missingHashes = hashes.filter((hash) => !qbFileSizeCache.has(hash))
+            if (missingHashes.length) {
+              const found = await (dependencies.qbFileSizes || qbTorrentFileSizes)(config as Config, missingHashes)
+              for (const hash of missingHashes) qbFileSizeCache.set(hash, found.get(hash) || null)
+            }
+            const matchable: ReleaseFileSizes[] = []
+            for (const release of candidates) {
+              const sizes = new Set<number>()
+              for (const hash of release.info_hashes || []) for (const size of qbFileSizeCache.get(String(hash).toLowerCase()) || []) sizes.add(size)
+              if (sizes.size) matchable.push({ group: release.releaseGroup, sizes })
+            }
+            const augmented = applySizeMatchedGroups(local, matchable)
+            if (augmented !== local) {
+              partOwnership = localPartOwnership(augmented, parts)
+              localGroups = augmented.groups
+              Object.assign(common, {
+                have: [...localGroups].sort(), have_by_part: partOwnership.have, owned_by_part: partOwnership.owned,
+                precise_part_ownership: partOwnership.precise, local_size_by_part: partOwnership.sizes,
+              })
+              log('INFO', `Size match: ${item.title} S${String(season).padStart(2, '0')} recognised ${Object.keys(augmented.groups_by_episode || {}).join(', ')} (Sonarr reported ${(local.groups || []).join(', ') || 'no group'})`)
+            }
+          } catch (error) {
+            if (!qbFileSizeWarned) { qbFileSizeWarned = true; log('WARNING', `Size-match against qBittorrent unavailable: ${errorMessage(error)}`) }
+          }
         }
         common.urls = sources
         common.anilist_ids = parts.map((part) => part.id)
