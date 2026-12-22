@@ -1404,6 +1404,44 @@ export function applySizeMatchedGroups(local: JsonObject, releases: ReleaseFileS
   }
 }
 
+/**
+ * Byte sizes of every file in the finished torrents Companion added (tagged
+ * "seadex"). SeaDex changes its picks and lists some torrents under another
+ * entry, so this - not the current listing - is what proves "I already
+ * downloaded this and imported it".
+ */
+export async function qbDownloadedFileSizes(config: Config): Promise<Set<number>> {
+  const torrents = (await qbGetTorrents(config)).filter((torrent) =>
+    Number(torrent.progress || 0) >= 0.999 && String(torrent.tags || '').split(',').some((tag) => tag.trim().toLowerCase() === 'seadex'))
+  const sizes = new Set<number>()
+  let failed = 0
+  for (let start = 0; start < torrents.length; start += 8) {
+    await Promise.all(torrents.slice(start, start + 8).map(async (torrent) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const response = await qbRequest(config, `/api/v2/torrents/files?hash=${encodeURIComponent(String(torrent.hash))}`)
+          if (response.status !== 200) throw new Error(`HTTP ${response.status}`)
+          for (const file of JSON.parse(await response.text()) as JsonObject[]) {
+            if (Number(file.size || 0) >= MIN_SIZE_MATCH_BYTES) sizes.add(Number(file.size))
+          }
+          return
+        } catch { await sleep(1000 * (attempt + 1)) }
+      }
+      failed += 1
+    }))
+  }
+  if (failed) log('WARNING', `Could not read the file list of ${failed} downloaded SeaDex torrent(s)`)
+  return sizes
+}
+
+/** True when every episode of the season has a file that came out of a downloaded SeaDex torrent. */
+export function seasonCameFromDownloads(local: JsonObject, downloaded: Set<number>): boolean {
+  const episodes = ((local.episode_numbers || []) as unknown[]).map(Number).filter((episode) => episode > 0)
+  const files = (local.file_sizes_by_episode || {}) as Record<string, unknown[]>
+  return episodes.length > 0 && downloaded.size > 0 &&
+    episodes.every((episode) => (files[String(episode)] || []).some((size) => downloaded.has(Number(size))))
+}
+
 export interface PartOwnership {
   have: Record<string, string[]>
   owned: Record<string, string[]>
@@ -1486,6 +1524,7 @@ export async function loadLocalLibrary(config: Config, scope: ScanScope = {}): P
 export interface ScanDependencies {
   seadexBest?: typeof seadexBest
   localItems?: (config: Config, scope?: ScanScope) => Promise<JsonObject[]>
+  downloadedSizes?: (config: Config) => Promise<Set<number>>
   anilistChain?: typeof anilistChain
   loadCache?: typeof loadCache
   saveLastResults?: typeof saveLastResults
@@ -1588,6 +1627,14 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
       return !['Sonarr', 'Radarr'].includes(source)
     })
     const results: JsonObject[] = []
+    let downloaded = new Set<number>()
+    // Tests that mock the library must not reach a real qBittorrent.
+    const readDownloads = dependencies.downloadedSizes || (dependencies.localItems ? null : qbDownloadedFileSizes)
+    if (readDownloads && config.qbittorrent_url) {
+      setState({ message: 'Reading downloaded SeaDex torrents…' })
+      try { downloaded = await readDownloads(config as Config) }
+      catch (error) { log('WARNING', `Could not read downloaded SeaDex torrents from qBittorrent: ${errorMessage(error)}`) }
+    }
     // The disk copy of scan results was previously only written once, after
     // the whole loop finished - a container restart mid-scan (e.g. pulling a
     // new image) killed the process before that ever happened, discarding
@@ -1758,6 +1805,13 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
         const commonBest = commonBestRelease(resolved, new Set(commonOwnedGroups))
         if (commonBest) { bestGroup = commonBest.releaseGroup; bestSize = commonBest.size || 0; ownsAllBest = true }
         const releases: JsonObject[] = []
+        if (seasonCameFromDownloads(local, downloaded)) {
+          // Already downloaded through SeaDex and imported: it is theirs, keep it
+          // (and unmonitor it) even if SeaDex has since changed its pick.
+          for (const part of resolved) for (const [kind, release] of orderedPartReleases(commonBest || part.best, part.alts)) releases.push(releaseDict(kind, release, part.label, part.source.url))
+          results.push({ ...common, key: `${item.arr}:${alid}:${season}:${bestGroup}`, status: 'best', owned_download: true, best_group: bestGroup, best_size: bestSize, releases })
+          continue
+        }
         if (partiallyResolved) {
           for (const part of resolved) for (const [kind, release] of orderedPartReleases(part.best, part.alts)) releases.push(releaseDict(kind, release, part.label, part.source.url))
           results.push({ ...common, key: `${item.arr}:${alid}:${season}:${bestGroup}`, status: 'partial', upgrade_available: !ownsAllBest, best_group: bestGroup, best_size: bestSize, releases })

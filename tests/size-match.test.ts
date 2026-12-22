@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { applySizeMatchedGroups, localPartOwnership } from '../server/app.js'
+import { applySizeMatchedGroups, localPartOwnership, seasonCameFromDownloads } from '../server/app.js'
 
 const GB = 1024 * 1024 * 1024
 
@@ -49,5 +49,22 @@ describe('size-matched release groups', () => {
     const local = { groups: ['A'], groups_by_episode: { A: [1] } }
     assert.equal(applySizeMatchedGroups(local, [{ group: 'X', sizes: new Set([GB]) }]), local)
     assert.equal(applySizeMatchedGroups({ ...local, file_sizes_by_episode: { 1: [GB] } }, []).groups_by_episode?.A?.[0], 1)
+  })
+})
+
+describe('seasons that came from downloaded SeaDex torrents', () => {
+  const local = { episode_numbers: [1, 2], file_sizes_by_episode: { 1: [GB + 1], 2: [GB + 2] } }
+  test('every episode file from a download counts', () => {
+    assert.equal(seasonCameFromDownloads(local, new Set([GB + 1, GB + 2, GB + 3])), true)
+  })
+  test('one episode from somewhere else does not', () => {
+    assert.equal(seasonCameFromDownloads(local, new Set([GB + 1])), false)
+  })
+  test('a missing episode file does not', () => {
+    assert.equal(seasonCameFromDownloads({ ...local, episode_numbers: [1, 2, 3] }, new Set([GB + 1, GB + 2])), false)
+  })
+  test('no episodes or no downloads never counts', () => {
+    assert.equal(seasonCameFromDownloads({ episode_numbers: [] }, new Set([GB])), false)
+    assert.equal(seasonCameFromDownloads(local, new Set()), false)
   })
 })
