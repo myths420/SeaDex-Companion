@@ -1366,7 +1366,7 @@ export function partBestGroups(part: JsonObject): Set<string> {
  * that parse as a group) end up with no group or a wrong one - and Companion
  * then can never see that a SeaDex release is already in the library. A
  * hardlinked or copied import has exactly the byte size of the file inside the
- * SeaDex torrent, so matching sizes proves which release an episode came from
+ * SeaDex torrent (SeaDex publishes every file's length), so matching sizes proves which release an episode came from
  * regardless of what it is called.
  */
 export interface ReleaseFileSizes { group: string; sizes: Set<number> }
@@ -1402,21 +1402,6 @@ export function applySizeMatchedGroups(local: JsonObject, releases: ReleaseFileS
     ...local, groups,
     groups_by_episode: Object.fromEntries([...groupsByEpisode].map(([group, episodes]) => [group, [...episodes].sort((left, right) => left - right)])),
   }
-}
-
-/** Byte sizes of the files in every given torrent that exists in qBittorrent (others are omitted). */
-export async function qbTorrentFileSizes(config: Config, hashes: string[]): Promise<Map<string, Set<number>>> {
-  const out = new Map<string, Set<number>>()
-  const present = await qbGetTorrents(config, hashes)
-  for (const torrent of present) {
-    const hash = String(torrent.hash || '').toLowerCase()
-    if (!hash || out.has(hash)) continue
-    const response = await qbRequest(config, `/api/v2/torrents/files?hash=${encodeURIComponent(hash)}`)
-    const text = await response.text()
-    if (response.status !== 200) continue
-    try { out.set(hash, new Set((JSON.parse(text) as JsonObject[]).map((file) => Number(file.size || 0)).filter((size) => size > 0))) } catch { /* unreadable file list: skip this torrent */ }
-  }
-  return out
 }
 
 export interface PartOwnership {
@@ -1501,7 +1486,6 @@ export async function loadLocalLibrary(config: Config, scope: ScanScope = {}): P
 export interface ScanDependencies {
   seadexBest?: typeof seadexBest
   localItems?: (config: Config, scope?: ScanScope) => Promise<JsonObject[]>
-  qbFileSizes?: (config: Config, hashes: string[]) => Promise<Map<string, Set<number>>>
   anilistChain?: typeof anilistChain
   loadCache?: typeof loadCache
   saveLastResults?: typeof saveLastResults
@@ -1604,8 +1588,6 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
       return !['Sonarr', 'Radarr'].includes(source)
     })
     const results: JsonObject[] = []
-    const qbFileSizeCache = new Map<string, Set<number> | null>()
-    let qbFileSizeWarned = false
     // The disk copy of scan results was previously only written once, after
     // the whole loop finished - a container restart mid-scan (e.g. pulling a
     // new image) killed the process before that ever happened, discarding
@@ -1731,34 +1713,19 @@ export async function runScan(config: Config | JsonObject, dependencies: ScanDep
           })
         }
         // Recognise releases Sonarr could not attribute (blank/wrong group) by
-        // matching file sizes against the SeaDex torrents that are in qBittorrent.
-        if (resolved.length && Object.keys(local.file_sizes_by_episode || {}).length && config.qbittorrent_url) {
-          try {
-            const candidates = resolved.flatMap((part) => [part.best, ...part.alts] as ReleaseCandidate[])
-            const hashes = [...new Set(candidates.flatMap((release) => (release.info_hashes || []).filter((hash) => /^[0-9a-f]{40}$/i.test(hash)).map((hash) => hash.toLowerCase())))]
-            const missingHashes = hashes.filter((hash) => !qbFileSizeCache.has(hash))
-            if (missingHashes.length) {
-              const found = await (dependencies.qbFileSizes || qbTorrentFileSizes)(config as Config, missingHashes)
-              for (const hash of missingHashes) qbFileSizeCache.set(hash, found.get(hash) || null)
-            }
-            const matchable: ReleaseFileSizes[] = []
-            for (const release of candidates) {
-              const sizes = new Set<number>()
-              for (const hash of release.info_hashes || []) for (const size of qbFileSizeCache.get(String(hash).toLowerCase()) || []) sizes.add(size)
-              if (sizes.size) matchable.push({ group: release.releaseGroup, sizes })
-            }
-            const augmented = applySizeMatchedGroups(local, matchable)
-            if (augmented !== local) {
-              partOwnership = localPartOwnership(augmented, parts)
-              localGroups = augmented.groups
-              Object.assign(common, {
-                have: [...localGroups].sort(), have_by_part: partOwnership.have, owned_by_part: partOwnership.owned,
-                precise_part_ownership: partOwnership.precise, local_size_by_part: partOwnership.sizes,
-              })
-              log('INFO', `Size match: ${item.title} S${String(season).padStart(2, '0')} recognised ${Object.keys(augmented.groups_by_episode || {}).join(', ')} (Sonarr reported ${(local.groups || []).join(', ') || 'no group'})`)
-            }
-          } catch (error) {
-            if (!qbFileSizeWarned) { qbFileSizeWarned = true; log('WARNING', `Size-match against qBittorrent unavailable: ${errorMessage(error)}`) }
+        // matching file sizes against the file lengths SeaDex publishes.
+        if (resolved.length && Object.keys(local.file_sizes_by_episode || {}).length) {
+          const matchable: ReleaseFileSizes[] = resolved.flatMap((part) => [part.best, ...part.alts] as ReleaseCandidate[])
+            .map((release) => ({ group: release.releaseGroup, sizes: new Set((release.source_files || []).map((file) => Number(file.length || 0)).filter((size) => size > 0)) }))
+          const augmented = applySizeMatchedGroups(local, matchable)
+          if (augmented !== local) {
+            partOwnership = localPartOwnership(augmented, parts)
+            localGroups = augmented.groups
+            Object.assign(common, {
+              have: [...localGroups].sort(), have_by_part: partOwnership.have, owned_by_part: partOwnership.owned,
+              precise_part_ownership: partOwnership.precise, local_size_by_part: partOwnership.sizes,
+            })
+            log('INFO', `Size match: ${item.title} S${String(season).padStart(2, '0')} recognised by file size (Sonarr reported ${(local.groups || []).join(', ') || 'no group'})`)
           }
         }
         common.urls = sources
