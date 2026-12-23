@@ -57,11 +57,14 @@ describe('seasons that came from downloaded SeaDex torrents', () => {
   test('every episode file from a download counts', () => {
     assert.equal(seasonCameFromDownloads(local, new Set([GB + 1, GB + 2, GB + 3])), true)
   })
-  test('one episode from somewhere else does not', () => {
-    assert.equal(seasonCameFromDownloads(local, new Set([GB + 1])), false)
+  test('one imported episode is enough', () => {
+    assert.equal(seasonCameFromDownloads(local, new Set([GB + 1])), true)
   })
-  test('a missing episode file does not', () => {
-    assert.equal(seasonCameFromDownloads({ ...local, episode_numbers: [1, 2, 3] }, new Set([GB + 1, GB + 2])), false)
+  test('a missing episode file does not stop it', () => {
+    assert.equal(seasonCameFromDownloads({ ...local, episode_numbers: [1, 2, 3] }, new Set([GB + 1])), true)
+  })
+  test('files from somewhere else do not count', () => {
+    assert.equal(seasonCameFromDownloads(local, new Set([GB + 9])), false)
   })
   test('no episodes or no downloads never counts', () => {
     assert.equal(seasonCameFromDownloads({ episode_numbers: [] }, new Set([GB])), false)

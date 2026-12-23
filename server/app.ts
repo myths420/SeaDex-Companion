@@ -1434,12 +1434,16 @@ export async function qbDownloadedFileSizes(config: Config): Promise<Set<number>
   return sizes
 }
 
-/** True when every episode of the season has a file that came out of a downloaded SeaDex torrent. */
+/**
+ * True when any episode of the season has a file that came out of a downloaded
+ * SeaDex torrent. One import is enough: the season is kept and unmonitored, so
+ * it is never offered for download again.
+ */
 export function seasonCameFromDownloads(local: JsonObject, downloaded: Set<number>): boolean {
   const episodes = ((local.episode_numbers || []) as unknown[]).map(Number).filter((episode) => episode > 0)
   const files = (local.file_sizes_by_episode || {}) as Record<string, unknown[]>
   return episodes.length > 0 && downloaded.size > 0 &&
-    episodes.every((episode) => (files[String(episode)] || []).some((size) => downloaded.has(Number(size))))
+    episodes.some((episode) => (files[String(episode)] || []).some((size) => downloaded.has(Number(size))))
 }
 
 export interface PartOwnership {
